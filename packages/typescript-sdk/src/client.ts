@@ -30,7 +30,12 @@ export class SorolensError extends Error {
   }
 
   get permanent(): boolean {
-    return this.status >= 400 && this.status < 500 && this.status !== 408 && this.status !== 429;
+    return (
+      this.status >= 400 &&
+      this.status < 500 &&
+      this.status !== 408 &&
+      this.status !== 429
+    );
   }
 }
 
@@ -140,60 +145,113 @@ export class SorolensClient {
   }
 
   getContractStats(contractId: string, window?: string): Promise<JsonObject> {
-    return this.get(`/api/v1/contracts/${encodeURIComponent(contractId)}/stats`, { window });
+    return this.get(
+      `/api/v1/contracts/${encodeURIComponent(contractId)}/stats`,
+      { window }
+    );
   }
 
   listContracts(params: ListParams = {}): Promise<Page<JsonObject>> {
     return this.page("/api/v1/contracts", params, "contracts");
   }
 
-  listEvents(contractId: string, params: ListParams = {}): Promise<Page<JsonObject>> {
-    return this.page(`/api/v1/contracts/${encodeURIComponent(contractId)}/events`, params, "events");
+  listEvents(
+    contractId: string,
+    params: ListParams = {}
+  ): Promise<Page<JsonObject>> {
+    return this.page(
+      `/api/v1/contracts/${encodeURIComponent(contractId)}/events`,
+      params,
+      "events"
+    );
   }
 
-  listInvocations(contractId: string, params: ListParams = {}): Promise<Page<JsonObject>> {
+  listInvocations(
+    contractId: string,
+    params: ListParams = {}
+  ): Promise<Page<JsonObject>> {
     return this.page(
       `/api/v1/contracts/${encodeURIComponent(contractId)}/invocations`,
       params,
-      "invocations",
+      "invocations"
     );
   }
 
   /** Async iterator over every contract, following `next_cursor`. */
   async *contracts(params: ListParams = {}): AsyncGenerator<JsonObject> {
-    yield* this.paginate((cursor) => this.listContracts({ ...params, ...(cursor ? { cursor } : {}) }));
+    yield* this.paginate(
+      (cursor) =>
+        this.listContracts({ ...params, ...(cursor ? { cursor } : {}) }),
+      params.cursor
+    );
   }
 
   /** Operation-named alias for {@link listEvents}. */
-  listContractEvents(contractId: string, params: ListParams = {}): Promise<Page<JsonObject>> {
+  listContractEvents(
+    contractId: string,
+    params: ListParams = {}
+  ): Promise<Page<JsonObject>> {
     return this.listEvents(contractId, params);
   }
 
   /** Operation-named alias for {@link listInvocations}. */
-  listContractInvocations(contractId: string, params: ListParams = {}): Promise<Page<JsonObject>> {
+  listContractInvocations(
+    contractId: string,
+    params: ListParams = {}
+  ): Promise<Page<JsonObject>> {
     return this.listInvocations(contractId, params);
   }
 
   /** Async iterator over every event of a contract. */
-  async *events(contractId: string, params: ListParams = {}): AsyncGenerator<JsonObject> {
-    yield* this.paginate((cursor) =>
-      this.listEvents(contractId, { ...params, ...(cursor ? { cursor } : {}) }),
+  async *events(
+    contractId: string,
+    params: ListParams = {}
+  ): AsyncGenerator<JsonObject> {
+    yield* this.paginate(
+      (cursor) =>
+        this.listEvents(contractId, {
+          ...params,
+          ...(cursor ? { cursor } : {}),
+        }),
+      params.cursor
     );
   }
 
   /** Async iterator over every invocation of a contract. */
-  async *invocations(contractId: string, params: ListParams = {}): AsyncGenerator<JsonObject> {
-    yield* this.paginate((cursor) =>
-      this.listInvocations(contractId, { ...params, ...(cursor ? { cursor } : {}) }),
+  async *invocations(
+    contractId: string,
+    params: ListParams = {}
+  ): AsyncGenerator<JsonObject> {
+    yield* this.paginate(
+      (cursor) =>
+        this.listInvocations(contractId, {
+          ...params,
+          ...(cursor ? { cursor } : {}),
+        }),
+      params.cursor
     );
   }
 
-  private async *paginate(fetchPage: (cursor?: string) => Promise<Page<JsonObject>>): AsyncGenerator<JsonObject> {
+  private async *paginate(
+    fetchPage: (cursor?: string) => Promise<Page<JsonObject>>,
+    initialCursor?: string
+  ): AsyncGenerator<JsonObject> {
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
+    if (typeof initialCursor === "string" && initialCursor.length > 0) {
+      seenCursors.add(initialCursor);
+      cursor = initialCursor;
+    }
     while (true) {
       const page = await fetchPage(cursor);
       yield* page.items;
       if (!page.nextCursor) return;
+      if (seenCursors.has(page.nextCursor)) {
+        throw new Error(
+          `Pagination cursor cycle detected: cursor "${page.nextCursor}" was already seen`
+        );
+      }
+      seenCursors.add(page.nextCursor);
       cursor = page.nextCursor;
     }
   }
@@ -205,11 +263,14 @@ export class SorolensClient {
    * has already yielded (at-least-once on the wire, at-most-once here for the
    * last 256 ids). A 401/403 ends the iteration with a `SorolensError`.
    */
-  async *streamEvents(options: StreamOptions = {}): AsyncGenerator<EventEnvelope> {
+  async *streamEvents(
+    options: StreamOptions = {}
+  ): AsyncGenerator<EventEnvelope> {
     const params: ListParams = {};
     if (options.contractId) params.contract_id = options.contractId;
     const url = new URL(this.baseUrl + "/api/v1/stream/events");
-    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
+    for (const [key, value] of Object.entries(params))
+      url.searchParams.set(key, String(value));
 
     const seen = new Set<string>();
     const order: string[] = [];
@@ -222,13 +283,16 @@ export class SorolensClient {
       options.signal?.addEventListener("abort", onAbort, { once: true });
       let timer = setTimeout(
         () => controller.abort(),
-        options.heartbeatTimeoutMs ?? 45_000,
+        options.heartbeatTimeoutMs ?? 45_000
       );
       try {
         const headers = this.headers();
         headers.Accept = "text/event-stream";
         if (lastEventId) headers["Last-Event-ID"] = lastEventId;
-        const response = await this.fetchImpl(url, { headers, signal: controller.signal });
+        const response = await this.fetchImpl(url, {
+          headers,
+          signal: controller.signal,
+        });
         if (!response.ok) {
           throw await this.error(response);
         }
@@ -245,7 +309,10 @@ export class SorolensClient {
           const { done, value } = await reader.read();
           if (done) break;
           clearTimeout(timer);
-          timer = setTimeout(() => controller.abort(), options.heartbeatTimeoutMs ?? 45_000);
+          timer = setTimeout(
+            () => controller.abort(),
+            options.heartbeatTimeoutMs ?? 45_000
+          );
           buffer += decoder.decode(value, { stream: true });
           let index = buffer.indexOf("\n");
           while (index !== -1) {
@@ -276,7 +343,8 @@ export class SorolensClient {
             } else if (!line.startsWith(":")) {
               const colon = line.indexOf(":");
               const field = colon === -1 ? line : line.slice(0, colon);
-              const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
+              const value =
+                colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
               if (field === "id") id = value;
               else if (field === "event") name = value;
               else if (field === "data") data.push(value);
@@ -288,7 +356,10 @@ export class SorolensClient {
         if (options.signal?.aborted) return;
         if (error instanceof SorolensError && error.permanent) throw error;
         const max = options.maxBackoffMs ?? 30_000;
-        const base = Math.min((options.initialBackoffMs ?? 500) * 2 ** attempt, max);
+        const base = Math.min(
+          (options.initialBackoffMs ?? 500) * 2 ** attempt,
+          max
+        );
         attempt += 1;
         await sleep(base / 2 + Math.random() * (base / 2));
       } finally {
@@ -298,11 +369,17 @@ export class SorolensClient {
     }
   }
 
-  private async page(path: string, params: ListParams, key: string): Promise<Page<JsonObject>> {
+  private async page(
+    path: string,
+    params: ListParams,
+    key: string
+  ): Promise<Page<JsonObject>> {
     const body = await this.get(path, params);
     const items = Array.isArray(body[key]) ? (body[key] as JsonObject[]) : [];
     const next = body.next_cursor;
-    return typeof next === "string" && next.length > 0 ? { items, nextCursor: next } : { items };
+    return typeof next === "string" && next.length > 0
+      ? { items, nextCursor: next }
+      : { items };
   }
 
   async get(path: string, params: ListParams = {}): Promise<JsonObject> {
@@ -312,17 +389,23 @@ export class SorolensClient {
     try {
       return JSON.parse(text) as JsonObject;
     } catch {
-      throw new SorolensError({ status: response.status, message: "invalid JSON response", body: text });
+      throw new SorolensError({
+        status: response.status,
+        message: "invalid JSON response",
+        body: text,
+      });
     }
   }
 
   private async request(path: string, params: ListParams): Promise<Response> {
     const url = new URL(this.baseUrl + path);
     for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined && value !== "") url.searchParams.set(key, String(value));
+      if (value !== undefined && value !== "")
+        url.searchParams.set(key, String(value));
     }
 
-    const retry = this.retry === false ? undefined : { ...DEFAULT_RETRY, ...this.retry };
+    const retry =
+      this.retry === false ? undefined : { ...DEFAULT_RETRY, ...this.retry };
     let attempt = 0;
     while (true) {
       const controller = new AbortController();
@@ -360,7 +443,10 @@ export class SorolensClient {
     }
   }
 
-  private delay(attempt: number, retry: { baseDelayMs: number; maxDelayMs: number }): number {
+  private delay(
+    attempt: number,
+    retry: { baseDelayMs: number; maxDelayMs: number }
+  ): number {
     const base = Math.min(retry.baseDelayMs * 2 ** attempt, retry.maxDelayMs);
     // Full jitter: anywhere in [base/2, base].
     return base / 2 + Math.random() * (base / 2);
@@ -388,6 +474,11 @@ export class SorolensClient {
     } catch {
       // Keep the status-only message.
     }
-    return new SorolensError({ status: response.status, ...(code ? { code } : {}), message, body });
+    return new SorolensError({
+      status: response.status,
+      ...(code ? { code } : {}),
+      message,
+      body,
+    });
   }
 }
