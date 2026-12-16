@@ -127,6 +127,86 @@ legend {
   margin-top: 8px;
 }
 
+.preview {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-page);
+}
+
+.preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preview-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.preview-summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.preview-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preview-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  font-size: 12px;
+}
+
+.preview-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.preview-badge[data-severity="Critical"] {
+  border-color: rgba(239, 68, 68, 0.5);
+  color: var(--danger);
+}
+
+.preview-badge[data-severity="Warning"] {
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #d97706;
+}
+
+.preview-badge[data-severity="Info"] {
+  border-color: rgba(6, 182, 212, 0.5);
+  color: var(--accent-strong);
+}
+
+.preview-message {
+  color: var(--text-secondary);
+}
+
+.preview-empty {
+  margin-top: 8px;
+}
+
 .hint {
   margin: 8px 0 0;
   color: var(--text-secondary);
