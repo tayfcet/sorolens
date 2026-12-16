@@ -294,3 +294,186 @@ test("testConnection surfaces an unreachable API", async () => {
     }
   );
 });
+
+test("status cache is partitioned by network and API base URL", async () => {
+  const byScope = {
+    "api.sorolens.xyz:mainnet": { tracked: true, inWatchlist: true },
+    "api.sorolens.xyz:testnet": { tracked: false, inWatchlist: false },
+    "staging.sorolens.example:testnet": { tracked: true, inWatchlist: false },
+  };
+  let activeScope = "api.sorolens.xyz:mainnet";
+
+  await withEnvironment(
+    {
+      settings: { network: "mainnet", apiBaseUrl: API_BASE },
+      api: (request) => {
+        const expected = byScope[`${request.url.host}:${activeScope.split(":")[1]}`];
+        if (request.method === "GET" && request.url.pathname === CONTRACT_PATH) {
+          return expected.tracked
+            ? jsonResponse(200, { id: CONTRACT_ID, status: "active" })
+            : jsonResponse(404, { error: "not found" });
+        }
+        if (request.method === "GET" && request.url.pathname === STATUS_PATH) {
+          return jsonResponse(200, { in_watchlist: expected.inWatchlist });
+        }
+        return jsonResponse(500, { error: "unhandled" });
+      },
+    },
+    async ({ fetchStub }) => {
+      const mainnetFirst = await handleMessage(
+        { type: MESSAGE.status, contractId: CONTRACT_ID },
+        {}
+      );
+      assert.equal(mainnetFirst.ok, true);
+      assert.equal(mainnetFirst.status.tracked, true);
+      assert.equal(mainnetFirst.status.inWatchlist, true);
+      assert.equal(mainnetFirst.status.network, "mainnet");
+      const callsAfterMainnet = fetchStub.calls.length;
+
+      // Switching to testnet must miss mainnet cache and fetch testnet status.
+      activeScope = "api.sorolens.xyz:testnet";
+      await handleMessage(
+        { type: MESSAGE.saveSettings, patch: { network: "testnet" } },
+        {}
+      );
+      const testnetFirst = await handleMessage(
+        { type: MESSAGE.status, contractId: CONTRACT_ID },
+        {}
+      );
+      assert.equal(testnetFirst.ok, true);
+      assert.equal(testnetFirst.status.tracked, false);
+      assert.equal(testnetFirst.status.inWatchlist, false);
+      assert.equal(testnetFirst.status.network, "testnet");
+      assert.ok(fetchStub.calls.length > callsAfterMainnet);
+      const callsAfterTestnet = fetchStub.calls.length;
+
+      // Switching API base on the same network must also be partitioned.
+      await handleMessage(
+        {
+          type: MESSAGE.saveSettings,
+          patch: { apiBaseUrl: "https://staging.sorolens.example" },
+        },
+        {}
+      );
+      const stagingRes = await handleMessage(
+        { type: MESSAGE.status, contractId: CONTRACT_ID },
+        {}
+      );
+      assert.equal(stagingRes.ok, true);
+      assert.equal(stagingRes.status.tracked, true);
+      assert.equal(stagingRes.status.inWatchlist, false);
+      assert.equal(stagingRes.status.apiBaseUrl, "https://staging.sorolens.example");
+      const callsAfterStaging = fetchStub.calls.length;
+      assert.ok(callsAfterStaging > callsAfterTestnet);
+
+      // Switching back to mainnet serves mainnet's cached entry without refetching.
+      await handleMessage(
+        {
+          type: MESSAGE.saveSettings,
+          patch: { network: "mainnet", apiBaseUrl: API_BASE },
+        },
+        {}
+      );
+      const mainnetCached = await handleMessage(
+        { type: MESSAGE.status, contractId: CONTRACT_ID },
+        {}
+      );
+      assert.equal(mainnetCached.status.tracked, true);
+      assert.equal(mainnetCached.status.inWatchlist, true);
+      assert.equal(fetchStub.calls.length, callsAfterStaging);
+
+      // And testnet still retains its own independent cached entry.
+      await handleMessage(
+        { type: MESSAGE.saveSettings, patch: { network: "testnet" } },
+        {}
+      );
+      const testnetCached = await handleMessage(
+        { type: MESSAGE.status, contractId: CONTRACT_ID },
+        {}
+      );
+      assert.equal(testnetCached.status.tracked, false);
+      assert.equal(testnetCached.status.inWatchlist, false);
+      assert.equal(fetchStub.calls.length, callsAfterStaging);
+    }
+  );
+});
+
+test("slow response from an earlier network cannot overwrite a subsequent network", async () => {
+  let releaseMainnetContract;
+  const mainnetContractGate = new Promise((resolve) => {
+    releaseMainnetContract = resolve;
+  });
+  let releaseMainnetWatchlist;
+  const mainnetWatchlistGate = new Promise((resolve) => {
+    releaseMainnetWatchlist = resolve;
+  });
+
+  let callMode = "mainnet-slow";
+  await withEnvironment(
+    {
+      settings: { network: "mainnet", apiBaseUrl: API_BASE },
+      api: async (request) => {
+        if (callMode === "mainnet-slow") {
+          if (request.url.pathname === CONTRACT_PATH) {
+            await mainnetContractGate;
+            return jsonResponse(200, { id: CONTRACT_ID, status: "active" });
+          }
+          if (request.url.pathname === STATUS_PATH) {
+            await mainnetWatchlistGate;
+            return jsonResponse(200, { in_watchlist: true });
+          }
+        }
+        if (request.url.pathname === CONTRACT_PATH) {
+          return jsonResponse(404, { error: "not found" });
+        }
+        if (request.url.pathname === STATUS_PATH) {
+          return jsonResponse(200, { in_watchlist: false });
+        }
+        return jsonResponse(500, { error: "unhandled" });
+      },
+    },
+    async ({ fetchStub }) => {
+      const slowMainnetPromise = handleMessage(
+        { type: MESSAGE.status, contractId: CONTRACT_ID },
+        {}
+      );
+      // Let the slow mainnet request get into flight.
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Switch to testnet while mainnet is still pending.
+      callMode = "testnet-fast";
+      await handleMessage(
+        { type: MESSAGE.saveSettings, patch: { network: "testnet" } },
+        {}
+      );
+
+      const fastTestnetResult = await handleMessage(
+        { type: MESSAGE.status, contractId: CONTRACT_ID },
+        {}
+      );
+      assert.equal(fastTestnetResult.ok, true);
+      assert.equal(fastTestnetResult.status.tracked, false);
+      assert.equal(fastTestnetResult.status.inWatchlist, false);
+      assert.equal(fastTestnetResult.status.network, "testnet");
+
+      // Now finish the slow mainnet request; its obsolete result must be ignored.
+      releaseMainnetContract();
+      releaseMainnetWatchlist();
+      const slowMainnetResult = await slowMainnetPromise;
+      assert.equal(slowMainnetResult.ok, false);
+      assert.equal(slowMainnetResult.stale, true);
+
+      // Testnet must still serve its own status from cache, uncorrupted.
+      const callsBeforeVerify = fetchStub.calls.length;
+      const testnetAfter = await handleMessage(
+        { type: MESSAGE.status, contractId: CONTRACT_ID },
+        {}
+      );
+      assert.equal(testnetAfter.ok, true);
+      assert.equal(testnetAfter.status.tracked, false);
+      assert.equal(testnetAfter.status.inWatchlist, false);
+      assert.equal(fetchStub.calls.length, callsBeforeVerify);
+    }
+  );
+});

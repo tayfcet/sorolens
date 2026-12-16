@@ -103,6 +103,13 @@ export async function getSettings() {
   };
 }
 
+let settingsEpoch = 0;
+
+/** Monotonic counter bumped whenever connection or identity settings change. */
+export function getSettingsEpoch() {
+  return settingsEpoch;
+}
+
 /** Keeps only known severity names, de-duplicated and in API order. */
 export function normalizeSeverities(value) {
   if (!Array.isArray(value)) return [...DEFAULT_SETTINGS.notifySeverities];
@@ -118,20 +125,25 @@ export function normalizeSeverities(value) {
 export async function saveSettings(patch) {
   const local = {};
   const sync = {};
+  let contextChanged = false;
   if (typeof patch.apiKey === "string") {
     local[LOCAL_KEYS.apiKey] = patch.apiKey.trim();
+    contextChanged = true;
   }
   if (patch.apiBaseUrl !== undefined) {
     sync[SYNC_KEYS.apiBaseUrl] =
       normalizeBaseUrl(patch.apiBaseUrl) || DEFAULT_API_BASE_URL;
+    contextChanged = true;
   }
   if (patch.network !== undefined) {
     sync[SYNC_KEYS.network] = NETWORKS.includes(patch.network)
       ? patch.network
       : DEFAULT_NETWORK;
+    contextChanged = true;
   }
   if (patch.userId !== undefined) {
     sync[SYNC_KEYS.userId] = patch.userId.trim() || generateUserId();
+    contextChanged = true;
   }
   if (patch.showInlineButtons !== undefined) {
     sync[SYNC_KEYS.showInlineButtons] = Boolean(patch.showInlineButtons);
@@ -148,6 +160,9 @@ export async function saveSettings(patch) {
     sync[SYNC_KEYS.notifySeverities] = normalizeSeverities(
       patch.notifySeverities
     );
+  }
+  if (contextChanged) {
+    settingsEpoch += 1;
   }
   const writes = [];
   if (Object.keys(local).length > 0) writes.push(storageSet("local", local));
@@ -170,6 +185,7 @@ export async function ensureUserId() {
 
 /** Clears the stored API key without touching the other preferences. */
 export async function clearApiKey() {
+  settingsEpoch += 1;
   await storageRemove("local", LOCAL_KEYS.apiKey);
 }
 
@@ -179,8 +195,28 @@ export async function clearApiKey() {
  * @property {boolean} tracked
  * @property {boolean} inWatchlist
  * @property {number} checkedAt
+ * @property {string} [network]
+ * @property {string} [apiBaseUrl]
  * @property {string} [error]
  */
+
+/**
+ * Builds the storage key for a cached status entry, partitioned by API base
+ * URL and network when scope metadata is supplied.
+ * @param {string} contractId
+ * @param {{ network?: string, apiBaseUrl?: string }} [scope]
+ */
+export function statusCacheKey(contractId, scope) {
+  if (!scope || (!scope.network && !scope.apiBaseUrl)) {
+    return contractId;
+  }
+  const network = NETWORKS.includes(scope.network)
+    ? scope.network
+    : DEFAULT_NETWORK;
+  const apiBaseUrl =
+    normalizeBaseUrl(scope.apiBaseUrl || "") || DEFAULT_API_BASE_URL;
+  return `${encodeURIComponent(apiBaseUrl)}|${network}|${contractId}`;
+}
 
 /** @returns {Promise<Record<string, CachedStatus>>} */
 export async function readStatusCache() {
@@ -190,9 +226,20 @@ export async function readStatusCache() {
 }
 
 /** Returns the cached entry when it is still inside the TTL window. */
-export function readFreshEntry(cache, contractId, now = Date.now()) {
-  const entry = cache[contractId];
+export function readFreshEntry(cache, contractId, now = Date.now(), scope) {
+  const key = statusCacheKey(contractId, scope);
+  const entry = cache[key];
   if (!entry || typeof entry.checkedAt !== "number") return null;
+  if (scope) {
+    const expectedNetwork = NETWORKS.includes(scope.network)
+      ? scope.network
+      : DEFAULT_NETWORK;
+    const expectedBase =
+      normalizeBaseUrl(scope.apiBaseUrl || "") || DEFAULT_API_BASE_URL;
+    if (entry.network !== expectedNetwork || entry.apiBaseUrl !== expectedBase) {
+      return null;
+    }
+  }
   if (now - entry.checkedAt > STATUS_CACHE_TTL_MS) return null;
   return entry;
 }
@@ -208,7 +255,13 @@ export async function writeStatusCache(cache, entries) {
   for (const entry of entries) {
     const checkedAt =
       typeof entry.checkedAt === "number" ? entry.checkedAt : now;
-    next[entry.contractId] = { ...entry, checkedAt };
+    const key = statusCacheKey(
+      entry.contractId,
+      entry.network || entry.apiBaseUrl
+        ? { network: entry.network, apiBaseUrl: entry.apiBaseUrl }
+        : undefined
+    );
+    next[key] = { ...entry, checkedAt };
   }
   const keys = Object.keys(next);
   if (keys.length > STATUS_CACHE_MAX_ENTRIES) {

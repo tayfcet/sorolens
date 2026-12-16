@@ -12,9 +12,12 @@ import {
   baseUrlToOriginPattern,
   ensureUserId,
   getSettings,
+  getSettingsEpoch,
+  normalizeBaseUrl,
   readFreshEntry,
   readStatusCache,
   saveSettings,
+  statusCacheKey,
   writeStatusCache,
 } from "../shared/storage.js";
 import {
@@ -44,13 +47,25 @@ import {
  */
 const tabScans = new Map();
 
+/**
+ * Deduplicates concurrent lookups within the same settings epoch, network,
+ * and API base so switching networks never reuses another network's promise.
+ * @type {Map<string, Promise<import("../shared/api.js").TrackingStatus>>}
+ */
+const inFlightStatuses = new Map();
+
+let cacheWriteQueue = Promise.resolve();
+
 const CONTEXT_MENU_ID = "sorolens-track-selection";
 
 /** Builds a client from the stored settings, creating the identity if needed. */
 async function createClient() {
-  const settings = await getSettings();
-  const userId = settings.userId || (await ensureUserId());
+  const rawSettings = await getSettings();
+  const userId = rawSettings.userId || (await ensureUserId());
+  const settings = { ...rawSettings, userId };
+  const startEpoch = getSettingsEpoch();
   return {
+    startEpoch,
     settings,
     client: new SorolensClient({
       apiBaseUrl: settings.apiBaseUrl,
@@ -61,33 +76,81 @@ async function createClient() {
   };
 }
 
-/** @param {import("../shared/api.js").TrackingStatus} status */
-function toCached(status) {
+/**
+ * Checks whether the network, API base, and credential context that started an
+ * in-flight operation is still active.
+ */
+async function isRequestCurrent(startEpoch, startSettings) {
+  if (getSettingsEpoch() !== startEpoch) return false;
+  const current = await getSettings();
+  return (
+    current.network === startSettings.network &&
+    normalizeBaseUrl(current.apiBaseUrl) ===
+      normalizeBaseUrl(startSettings.apiBaseUrl) &&
+    current.apiKey === startSettings.apiKey &&
+    current.userId === startSettings.userId
+  );
+}
+
+/**
+ * @param {import("../shared/api.js").TrackingStatus} status
+ * @param {import("../shared/storage.js").SorolensSettings} [settings]
+ */
+function toCached(status, settings) {
   return {
     contractId: status.contractId,
     tracked: status.tracked,
     inWatchlist: status.inWatchlist,
     checkedAt: Date.now(),
+    ...(settings
+      ? {
+          network: settings.network,
+          apiBaseUrl: normalizeBaseUrl(settings.apiBaseUrl),
+        }
+      : {}),
     ...(status.error ? { error: status.error } : {}),
   };
 }
 
 /**
+ * Serializes status-cache writes against the latest stored snapshot and skips
+ * writing if active settings changed while the network request was in flight.
+ */
+function persistCachedStatuses(entries, startEpoch, startSettings) {
+  const task = cacheWriteQueue.then(async () => {
+    if (!(await isRequestCurrent(startEpoch, startSettings))) {
+      return false;
+    }
+    if (entries.length === 0) return true;
+    const latestCache = await readStatusCache();
+    await writeStatusCache(latestCache, entries);
+    return true;
+  });
+  cacheWriteQueue = task.catch(() => false);
+  return task;
+}
+
+/**
  * Resolves statuses for a batch, serving fresh cache entries and fetching the
  * rest with a small concurrency limit so a page full of IDs cannot burst the
- * API's rate limit.
+ * API's rate limit. Cache entries and in-flight promises are scoped by
+ * active network and API base URL; obsolete responses are ignored.
  *
  * @param {string[]} contractIds
  * @param {{ force?: boolean }} [options]
  */
 async function resolveStatuses(contractIds, { force = false } = {}) {
-  const { client, settings } = await createClient();
+  const { client, settings, startEpoch } = await createClient();
+  const now = Date.now();
   const cache = await readStatusCache();
   const results = [];
   const missing = [];
+  const fetched = [];
 
   for (const contractId of contractIds) {
-    const cached = force ? null : readFreshEntry(cache, contractId);
+    const cached = force
+      ? null
+      : readFreshEntry(cache, contractId, now, settings);
     if (cached) {
       results.push({
         contractId,
@@ -104,13 +167,33 @@ async function resolveStatuses(contractIds, { force = false } = {}) {
   for (let i = 0; i < missing.length; i += CONCURRENCY) {
     const slice = missing.slice(i, i + CONCURRENCY);
     const settled = await Promise.all(
-      slice.map((contractId) => client.getTrackingStatus(contractId))
+      slice.map((contractId) => {
+        const flightKey = `${startEpoch}|${statusCacheKey(contractId, settings)}`;
+        let promise = !force ? inFlightStatuses.get(flightKey) : null;
+        if (!promise) {
+          promise = client.getTrackingStatus(contractId).finally(() => {
+            if (inFlightStatuses.get(flightKey) === promise) {
+              inFlightStatuses.delete(flightKey);
+            }
+          });
+          inFlightStatuses.set(flightKey, promise);
+        }
+        return promise;
+      })
     );
+    fetched.push(...settled);
     results.push(...settled);
   }
 
-  if (results.length > 0) {
-    await writeStatusCache(cache, results.map(toCached));
+  if (fetched.length > 0) {
+    const persisted = await persistCachedStatuses(
+      fetched.map((status) => toCached(status, settings)),
+      startEpoch,
+      settings
+    );
+    if (!persisted) {
+      return [];
+    }
   }
 
   // Preserve the caller's ordering.
@@ -118,7 +201,11 @@ async function resolveStatuses(contractIds, { force = false } = {}) {
   return contractIds
     .map((contractId) => byId.get(contractId))
     .filter(Boolean)
-    .map((status) => ({ ...status, network: settings.network }));
+    .map((status) => ({
+      ...status,
+      network: settings.network,
+      apiBaseUrl: normalizeBaseUrl(settings.apiBaseUrl),
+    }));
 }
 
 /** Updates the toolbar badge to the number of IDs seen on the tab. */
@@ -264,15 +351,19 @@ async function onInstalled(details) {
 async function onContextMenuClick(info, tab) {
   const contractId = normalizeContractId((info && info.selectionText) || "");
   if (!contractId) return;
-  const { client, settings } = await createClient();
+  const { client, settings, startEpoch } = await createClient();
   try {
     const outcome = await client.track(contractId, {
       network: settings.network || DEFAULT_NETWORK,
       watchlist: settings.trackWatchlist,
     });
     const status = await client.getTrackingStatus(contractId);
-    const cache = await readStatusCache();
-    await writeStatusCache(cache, [toCached(status)]);
+    const persisted = await persistCachedStatuses(
+      [toCached(status, settings)],
+      startEpoch,
+      settings
+    );
+    if (!persisted) return;
     if (tab && typeof tab.id === "number") {
       await refreshBadge(tab.id, outcome.inWatchlist ? 1 : 0);
     }
@@ -294,7 +385,11 @@ async function handleMessage(message, sender) {
       return { ok: true, settings: await getSettings() };
 
     case MESSAGE.saveSettings: {
+      const beforeEpoch = getSettingsEpoch();
       const settings = await saveSettings(message.patch || {});
+      if (getSettingsEpoch() !== beforeEpoch) {
+        inFlightStatuses.clear();
+      }
       void ensureAlertPolling();
       return { ok: true, settings };
     }
@@ -333,10 +428,17 @@ async function handleMessage(message, sender) {
     case MESSAGE.status: {
       const contractId = normalizeContractId(message.contractId || "");
       if (!contractId) return { ok: false, error: "Invalid contract ID" };
-      const [status] = await resolveStatuses([contractId], {
+      const statuses = await resolveStatuses([contractId], {
         force: Boolean(message.force),
       });
-      return { ok: true, status };
+      if (statuses.length === 0) {
+        return {
+          ok: false,
+          stale: true,
+          error: "Settings changed while request was in flight",
+        };
+      }
+      return { ok: true, status: statuses[0] };
     }
 
     case MESSAGE.statusBatch: {
@@ -347,13 +449,21 @@ async function handleMessage(message, sender) {
       const statuses = await resolveStatuses(contractIds, {
         force: Boolean(message.force),
       });
+      if (contractIds.length > 0 && statuses.length === 0) {
+        return {
+          ok: false,
+          stale: true,
+          statuses: [],
+          error: "Settings changed while request was in flight",
+        };
+      }
       return { ok: true, statuses };
     }
 
     case MESSAGE.track: {
       const contractId = normalizeContractId(message.contractId || "");
       if (!contractId) return { ok: false, error: "Invalid contract ID" };
-      const { client, settings } = await createClient();
+      const { client, settings, startEpoch } = await createClient();
       try {
         const outcome = await client.track(contractId, {
           network: message.network || settings.network,
@@ -361,9 +471,27 @@ async function handleMessage(message, sender) {
           watchlist: settings.trackWatchlist,
         });
         const status = await client.getTrackingStatus(contractId);
-        const cache = await readStatusCache();
-        await writeStatusCache(cache, [toCached(status)]);
-        return { ok: true, outcome, status };
+        const persisted = await persistCachedStatuses(
+          [toCached(status, settings)],
+          startEpoch,
+          settings
+        );
+        if (!persisted) {
+          return {
+            ok: false,
+            stale: true,
+            error: "Settings changed while request was in flight",
+          };
+        }
+        return {
+          ok: true,
+          outcome,
+          status: {
+            ...status,
+            network: settings.network,
+            apiBaseUrl: normalizeBaseUrl(settings.apiBaseUrl),
+          },
+        };
       } catch (error) {
         return { ok: false, error: describeError(error) };
       }
@@ -372,13 +500,30 @@ async function handleMessage(message, sender) {
     case MESSAGE.untrack: {
       const contractId = normalizeContractId(message.contractId || "");
       if (!contractId) return { ok: false, error: "Invalid contract ID" };
-      const { client } = await createClient();
+      const { client, settings, startEpoch } = await createClient();
       try {
         await client.untrack(contractId);
         const status = await client.getTrackingStatus(contractId);
-        const cache = await readStatusCache();
-        await writeStatusCache(cache, [toCached(status)]);
-        return { ok: true, status };
+        const persisted = await persistCachedStatuses(
+          [toCached(status, settings)],
+          startEpoch,
+          settings
+        );
+        if (!persisted) {
+          return {
+            ok: false,
+            stale: true,
+            error: "Settings changed while request was in flight",
+          };
+        }
+        return {
+          ok: true,
+          status: {
+            ...status,
+            network: settings.network,
+            apiBaseUrl: normalizeBaseUrl(settings.apiBaseUrl),
+          },
+        };
       } catch (error) {
         return { ok: false, error: describeError(error) };
       }
@@ -510,6 +655,7 @@ export const __test__ = {
   onContextMenuClick,
   refreshBadge,
   tabScans,
+  inFlightStatuses,
   CONTEXT_MENU_ID,
   onAlertAlarm,
   ensureAlertPolling,
