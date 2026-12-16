@@ -53,10 +53,15 @@ const buttonCounts = new Map();
 /** container element -> set of contract IDs already decorated inside it. */
 const decoratedContainers = new WeakMap();
 
+/** inserted button -> { reference: Node, container: Element, contractId: string } */
+const buttonMeta = new WeakMap();
+
+/** active buttons inserted by this script, for reconciliation across scans. */
+const trackedButtons = new Set();
+
 let lastScanIds = [];
 let scanTimer = null;
-
-const api = getBrowserApi();
+let scanGeneration = 0;
 
 /** True when the element may have UI inserted around it. */
 function isScannable(element) {
@@ -75,6 +80,7 @@ function sendMessage(message) {
       }
     };
     try {
+      const api = getBrowserApi();
       const maybe = api.runtime.sendMessage(message, (response) => {
         done(api.runtime.lastError ? null : response);
       });
@@ -154,6 +160,102 @@ function setButtonState(button, state, detail) {
 }
 
 /**
+ * Removes an injected button and clears its tracking counters.
+ * @param {HTMLButtonElement} button
+ */
+function untrackButton(button) {
+  const meta = buttonMeta.get(button);
+  const contractId =
+    button.getAttribute(CONTRACT_ATTRIBUTE) || (meta && meta.contractId) || "";
+  const container = (meta && meta.container) || button.parentElement;
+
+  button.remove();
+  trackedButtons.delete(button);
+  buttonMeta.delete(button);
+
+  if (contractId) {
+    const nextCount = Math.max(0, (buttonCounts.get(contractId) || 0) - 1);
+    if (nextCount === 0) buttonCounts.delete(contractId);
+    else buttonCounts.set(contractId, nextCount);
+  }
+
+  if (container) {
+    const decorated = decoratedContainers.get(container);
+    if (decorated && contractId) {
+      const stillPresent = Array.from(
+        container.querySelectorAll(BUTTON_SELECTOR)
+      ).some(
+        (other) =>
+          other !== button &&
+          other.getAttribute(CONTRACT_ATTRIBUTE) === contractId
+      );
+      if (!stillPresent) {
+        decorated.delete(contractId);
+      }
+    }
+  }
+}
+
+/**
+ * Removes stale or duplicate buttons whose reference moved, disappeared, or
+ * changed contract ID, keeping active buttons intact.
+ * @param {Map<string, Node>} anchors
+ * @param {string[]} ids
+ */
+function reconcileButtons(anchors, ids) {
+  /** @type {Map<Node, Set<string>>} */
+  const desiredByRef = new Map();
+  for (const id of ids) {
+    const ref = anchors.get(id);
+    if (!ref) continue;
+    let set = desiredByRef.get(ref);
+    if (!set) {
+      set = new Set();
+      desiredByRef.set(ref, set);
+    }
+    set.add(id);
+  }
+
+  /** @type {Map<Node, Set<string>>} */
+  const keptByRef = new Map();
+  const existing = new Set([
+    ...trackedButtons,
+    ...document.querySelectorAll(BUTTON_SELECTOR),
+  ]);
+
+  for (const button of existing) {
+    const meta = buttonMeta.get(button);
+    const contractId =
+      button.getAttribute(CONTRACT_ATTRIBUTE) ||
+      (meta && meta.contractId) ||
+      "";
+    const ref = meta && meta.reference;
+    const desired = ref ? desiredByRef.get(ref) : null;
+    const isValid =
+      button.isConnected &&
+      Boolean(ref && ref.isConnected) &&
+      Boolean(contractId) &&
+      Boolean(desired && desired.has(contractId));
+
+    if (!isValid) {
+      untrackButton(button);
+      continue;
+    }
+
+    let kept = keptByRef.get(ref);
+    if (!kept) {
+      kept = new Set();
+      keptByRef.set(ref, kept);
+    }
+    if (kept.has(contractId)) {
+      untrackButton(button);
+      continue;
+    }
+    kept.add(contractId);
+  }
+}
+
+/**
  * Inserts a button next to `reference` (a text node or an element).
  * Text nodes cannot use `insertAdjacentElement`, so they take the
  * `insertBefore` path against their parent.
@@ -176,6 +278,8 @@ function insertButtonAfter(reference, contractId) {
   decorated.add(contractId);
   decoratedContainers.set(container, decorated);
   buttonCounts.set(contractId, count + 1);
+  buttonMeta.set(button, { reference, container, contractId });
+  trackedButtons.add(button);
   return true;
 }
 
@@ -202,14 +306,25 @@ function scanPage() {
     const parent = node.parentElement;
     const value = node.nodeValue || "";
     if (parent && value.length >= CONTRACT_ID_LENGTH && isScannable(parent)) {
-      for (const id of findContractIds(value)) {
-        if (ids.size > CONTENT.maxDecoratedIds) break;
-        ids.add(id);
-        if (anchors.has(id)) continue;
-        // Inside a link, decorate after the link so the injected button is not
-        // a nested interactive element.
-        const link = parent.closest("a");
-        anchors.set(id, link || node);
+      // Inside a link, decorate after the link so the injected button is not
+      // a nested interactive element. When the link href already points to a
+      // contract ID, let that destination win over stale inner text.
+      const link = parent.closest("a");
+      const linkHrefId = link
+        ? contractIdFromUrl(link.getAttribute("href") || "")
+        : null;
+      if (link && linkHrefId) {
+        if (ids.size <= CONTENT.maxDecoratedIds) {
+          ids.add(linkHrefId);
+          if (!anchors.has(linkHrefId)) anchors.set(linkHrefId, link);
+        }
+      } else {
+        for (const id of findContractIds(value)) {
+          if (ids.size > CONTENT.maxDecoratedIds) break;
+          ids.add(id);
+          if (anchors.has(id)) continue;
+          anchors.set(id, link || node);
+        }
       }
     }
     node = walker.nextNode();
@@ -229,8 +344,9 @@ function scanPage() {
   return { ids: found, anchors };
 }
 
-/** Inserts one button per distinct ID found on the page. */
+/** Reconciles existing controls and inserts one button per distinct ID found. */
 function decorate(anchors, ids) {
+  reconcileButtons(anchors, ids);
   for (const id of ids) {
     const reference = anchors.get(id);
     if (!reference) continue;
@@ -243,12 +359,13 @@ function decorate(anchors, ids) {
 }
 
 /** Fetches statuses for the IDs on the page and reflects them on the buttons. */
-async function refreshButtonStates(ids) {
+async function refreshButtonStates(ids, generation = scanGeneration) {
   if (ids.length === 0) return;
   const response = await sendMessage({
     type: MESSAGE.statusBatch,
     contractIds: ids,
   });
+  if (generation !== scanGeneration) return;
   if (!response || !response.ok || !Array.isArray(response.statuses)) return;
   for (const status of response.statuses) {
     const buttons = document.querySelectorAll(
@@ -321,26 +438,38 @@ function report(ids) {
 
 /** Runs one scan cycle: collect, decorate, report, refresh states. */
 function runScan() {
+  scanGeneration += 1;
+  const generation = scanGeneration;
   const { ids, anchors } = scanPage();
   if (settings.showInlineButtons) decorate(anchors, ids);
+  else removeButtons();
   report(ids);
-  void refreshButtonStates(ids);
+  return refreshButtonStates(ids, generation);
 }
 
 /** Debounced rescan used by the MutationObserver. */
 function scheduleRescan() {
   if (scanTimer !== null) return;
-  scanTimer = window.setTimeout(() => {
+  scanTimer = globalThis.setTimeout(() => {
     scanTimer = null;
-    runScan();
+    void runScan();
   }, CONTENT.rescanDebounceMs);
 }
 
 /** True when a mutation batch only contains our own UI, or nothing. */
 function isOwnMutation(record) {
+  if (record && record.type === "attributes") {
+    const target = record.target;
+    return Boolean(
+      target &&
+      target.nodeType === Node.ELEMENT_NODE &&
+      (target.hasAttribute(UI_ATTRIBUTE) ||
+        Boolean(target.closest(`[${UI_ATTRIBUTE}]`)))
+    );
+  }
   const nodes = [
-    ...Array.from(record.addedNodes || []),
-    ...Array.from(record.removedNodes || []),
+    ...Array.from((record && record.addedNodes) || []),
+    ...Array.from((record && record.removedNodes) || []),
   ];
   if (nodes.length === 0) return true;
   return nodes.every((node) => {
@@ -364,14 +493,31 @@ async function loadSettings() {
 
 /** Removes every injected button; used when inline buttons are turned off. */
 function removeButtons() {
-  for (const button of document.querySelectorAll(BUTTON_SELECTOR)) {
-    button.remove();
+  const buttons = new Set([
+    ...trackedButtons,
+    ...document.querySelectorAll(BUTTON_SELECTOR),
+  ]);
+  for (const button of buttons) {
+    untrackButton(button);
   }
+  trackedButtons.clear();
   buttonCounts.clear();
+}
+
+function resetState() {
+  removeButtons();
+  lastScanIds = [];
+  scanGeneration = 0;
+  if (scanTimer !== null) {
+    clearTimeout(scanTimer);
+    scanTimer = null;
+  }
+  settings = { showInlineButtons: true };
 }
 
 /** Entry point, called by the classic loader (src/content/loader.js). */
 export async function start() {
+  const api = getBrowserApi();
   await loadSettings();
 
   document.addEventListener("click", (event) => void onClick(event), true);
@@ -385,7 +531,7 @@ export async function start() {
     if (message.type === MESSAGE.rescan) {
       void loadSettings().then(() => {
         if (!settings.showInlineButtons) removeButtons();
-        runScan();
+        void runScan();
       });
       sendResponse({ ok: true });
       return undefined;
@@ -393,7 +539,7 @@ export async function start() {
     return undefined;
   });
 
-  runScan();
+  void runScan();
 
   if (typeof MutationObserver === "function") {
     const observer = new MutationObserver((records) => {
@@ -403,6 +549,8 @@ export async function start() {
     observer.observe(document.documentElement, {
       childList: true,
       subtree: true,
+      attributes: true,
+      attributeFilter: ["href"],
     });
   }
 }
@@ -411,10 +559,16 @@ export async function start() {
 export const __test__ = {
   scanPage,
   decorate,
+  reconcileButtons,
+  runScan,
+  removeButtons,
+  resetState,
+  onClick,
   insertButtonAfter,
   setButtonState,
   createButton,
   isOwnMutation,
+  getLastScanIds: () => lastScanIds,
   UI_ATTRIBUTE,
   CONTRACT_ATTRIBUTE,
   STATE_ATTRIBUTE,
