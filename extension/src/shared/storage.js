@@ -43,6 +43,20 @@ export const DEFAULT_SETTINGS = {
   notifySeverities: ["Critical", "Warning"],
 };
 
+export const PREFERENCES_EXPORT_VERSION = 1;
+
+/**
+ * Explicit allowlist of portable preferences. Identity (`userId`) and
+ * connection credentials/endpoints (`apiKey`, `apiBaseUrl`) are excluded.
+ */
+export const PORTABLE_PREFERENCE_KEYS = Object.freeze([
+  "network",
+  "showInlineButtons",
+  "trackWatchlist",
+  "notificationsEnabled",
+  "notifySeverities",
+]);
+
 /** Trims a user-entered base URL and drops a trailing slash. */
 export function normalizeBaseUrl(value) {
   if (typeof value !== "string") return "";
@@ -171,6 +185,129 @@ export async function ensureUserId() {
 /** Clears the stored API key without touching the other preferences. */
 export async function clearApiKey() {
   await storageRemove("local", LOCAL_KEYS.apiKey);
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Extracts and normalizes only the allowlisted portable preferences.
+ * @param {Partial<SorolensSettings>} [settings]
+ */
+export function pickPortablePreferences(settings = {}) {
+  const source = isPlainObject(settings) ? settings : {};
+  const network = String(source.network || DEFAULT_NETWORK);
+  return {
+    network: NETWORKS.includes(network) ? network : DEFAULT_NETWORK,
+    showInlineButtons: source.showInlineButtons !== false,
+    trackWatchlist: source.trackWatchlist !== false,
+    notificationsEnabled: source.notificationsEnabled !== false,
+    notifySeverities: normalizeSeverities(source.notifySeverities),
+  };
+}
+
+/**
+ * Builds a versioned portable preferences export without identity or credentials.
+ * @param {Partial<SorolensSettings>} [settings]
+ */
+export function buildPreferencesExport(settings = {}) {
+  return {
+    version: PREFERENCES_EXPORT_VERSION,
+    preferences: pickPortablePreferences(settings),
+  };
+}
+
+/**
+ * Exports current portable preferences (network, display, notifications).
+ * @returns {Promise<{ version: number, preferences: ReturnType<typeof pickPortablePreferences> }>}
+ */
+export async function exportPreferences() {
+  const settings = await getSettings();
+  return buildPreferencesExport(settings);
+}
+
+/**
+ * Validates and extracts an allowlisted settings patch from a portable export.
+ * @param {string | Record<string, unknown>} input
+ * @returns {{ ok: true, version: number, patch: Partial<SorolensSettings> } | { ok: false, error: string }}
+ */
+export function parsePreferencesImport(input) {
+  let payload = input;
+  if (typeof input === "string") {
+    try {
+      payload = JSON.parse(input);
+    } catch {
+      return { ok: false, error: "Invalid preferences JSON" };
+    }
+  }
+  if (!isPlainObject(payload)) {
+    return { ok: false, error: "Preferences export must be an object" };
+  }
+  if (payload.version !== PREFERENCES_EXPORT_VERSION) {
+    return {
+      ok: false,
+      error: `Unsupported preferences export version: ${String(payload.version)}`,
+    };
+  }
+  if (!isPlainObject(payload.preferences)) {
+    return { ok: false, error: "Preferences export is missing preferences" };
+  }
+
+  const source = payload.preferences;
+  /** @type {Partial<SorolensSettings>} */
+  const patch = {};
+
+  for (const key of PORTABLE_PREFERENCE_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
+    const value = source[key];
+    if (key === "network") {
+      if (typeof value === "string" && NETWORKS.includes(value)) {
+        patch.network = value;
+      }
+    } else if (
+      key === "showInlineButtons" ||
+      key === "trackWatchlist" ||
+      key === "notificationsEnabled"
+    ) {
+      if (typeof value === "boolean") {
+        patch[key] = value;
+      }
+    } else if (key === "notifySeverities") {
+      if (Array.isArray(value)) {
+        patch.notifySeverities = normalizeSeverities(value);
+      }
+    }
+  }
+
+  if (Object.keys(patch).length === 0) {
+    return { ok: false, error: "No supported preferences found in import" };
+  }
+
+  return { ok: true, version: PREFERENCES_EXPORT_VERSION, patch };
+}
+
+/**
+ * Imports versioned portable preferences into storage.
+ * Unknown versions or invalid payloads leave stored settings untouched.
+ * @param {string | Record<string, unknown>} input
+ */
+export async function importPreferences(input) {
+  const parsed = parsePreferencesImport(input);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      error: parsed.error,
+      settings: await getSettings(),
+    };
+  }
+  const settings = await saveSettings(parsed.patch);
+  return {
+    ok: true,
+    version: parsed.version,
+    importedKeys: Object.keys(parsed.patch),
+    settings,
+  };
 }
 
 /**

@@ -3,11 +3,15 @@ import assert from "node:assert/strict";
 
 import {
   DEFAULT_SETTINGS,
+  PORTABLE_PREFERENCE_KEYS,
+  PREFERENCES_EXPORT_VERSION,
   baseUrlToOriginPattern,
   clearApiKey,
   ensureUserId,
+  exportPreferences,
   generateUserId,
   getSettings,
+  importPreferences,
   normalizeBaseUrl,
   readFreshEntry,
   readStatusCache,
@@ -161,6 +165,135 @@ test("writeStatusCache merges entries and trims the oldest beyond the cap", asyn
     assert.ok(
       filled["C" + String(STATUS_CACHE_MAX_ENTRIES + 9).padStart(55, "0")]
     );
+  } finally {
+    browser.restore();
+  }
+});
+
+test("exportPreferences excludes identity and connection credentials and round-trips across fresh storage", async () => {
+  let exportedJson;
+  const sourceBrowser = installFakeBrowser();
+  try {
+    await saveSettings({
+      apiKey: "sl_secret_source_key",
+      userId: "user_source_account",
+      apiBaseUrl: "https://private.sorolens.internal",
+      network: "testnet",
+      showInlineButtons: false,
+      trackWatchlist: false,
+      notificationsEnabled: false,
+      notifySeverities: ["Critical", "Info"],
+    });
+
+    const exported = await exportPreferences();
+    assert.equal(exported.version, PREFERENCES_EXPORT_VERSION);
+    assert.deepEqual(
+      Object.keys(exported.preferences).sort(),
+      [...PORTABLE_PREFERENCE_KEYS].sort()
+    );
+    assert.deepEqual(exported.preferences, {
+      network: "testnet",
+      showInlineButtons: false,
+      trackWatchlist: false,
+      notificationsEnabled: false,
+      notifySeverities: ["Critical", "Info"],
+    });
+
+    exportedJson = JSON.stringify(exported);
+    assert.equal(exportedJson.includes("sl_secret_source_key"), false);
+    assert.equal(exportedJson.includes("user_source_account"), false);
+    assert.equal(exportedJson.includes("private.sorolens.internal"), false);
+    assert.equal(exportedJson.includes("apiKey"), false);
+    assert.equal(exportedJson.includes("userId"), false);
+    assert.equal(exportedJson.includes("apiBaseUrl"), false);
+  } finally {
+    sourceBrowser.restore();
+  }
+
+  const targetBrowser = installFakeBrowser();
+  try {
+    await saveSettings({
+      apiKey: "sl_target_device_key",
+      userId: "user_target_device",
+      apiBaseUrl: "https://target.sorolens.example",
+    });
+
+    const imported = await importPreferences(exportedJson);
+    assert.equal(imported.ok, true);
+    assert.equal(imported.version, PREFERENCES_EXPORT_VERSION);
+
+    const actual = await getSettings();
+    assert.deepEqual(actual, {
+      apiKey: "sl_target_device_key",
+      userId: "user_target_device",
+      apiBaseUrl: "https://target.sorolens.example",
+      network: "testnet",
+      showInlineButtons: false,
+      trackWatchlist: false,
+      notificationsEnabled: false,
+      notifySeverities: ["Critical", "Info"],
+    });
+  } finally {
+    targetBrowser.restore();
+  }
+});
+
+test("importPreferences leaves current settings untouched on unknown version or disallowed fields", async () => {
+  const browser = installFakeBrowser();
+  try {
+    await saveSettings({
+      apiKey: "sl_keep_me",
+      userId: "user_keep_me",
+      apiBaseUrl: "https://keep.sorolens.example",
+      network: "futurenet",
+      showInlineButtons: true,
+      trackWatchlist: true,
+      notificationsEnabled: true,
+      notifySeverities: ["Critical"],
+    });
+    const beforeLocal = new Map(browser.local);
+    const beforeSync = new Map(browser.sync);
+    const beforeSettings = await getSettings();
+
+    for (const badPayload of [
+      { version: 99, preferences: { network: "testnet", showInlineButtons: false } },
+      { version: "1", preferences: { network: "testnet" } },
+      { preferences: { network: "testnet" } },
+      "{not valid json",
+      {
+        version: PREFERENCES_EXPORT_VERSION,
+        preferences: {
+          apiKey: "sl_injected",
+          userId: "user_injected",
+          apiBaseUrl: "https://evil.example",
+        },
+      },
+    ]) {
+      const result = await importPreferences(badPayload);
+      assert.equal(result.ok, false);
+      assert.deepEqual(await getSettings(), beforeSettings);
+      assert.deepEqual(browser.local, beforeLocal);
+      assert.deepEqual(browser.sync, beforeSync);
+    }
+
+    // Extra disallowed fields alongside valid ones are ignored by the allowlist.
+    const mixed = await importPreferences({
+      version: PREFERENCES_EXPORT_VERSION,
+      preferences: {
+        network: "standalone",
+        notifySeverities: ["Warning", "Bogus"],
+        apiKey: "sl_injected",
+        userId: "user_injected",
+        apiBaseUrl: "https://evil.example",
+      },
+    });
+    assert.equal(mixed.ok, true);
+    const afterMixed = await getSettings();
+    assert.equal(afterMixed.apiKey, "sl_keep_me");
+    assert.equal(afterMixed.userId, "user_keep_me");
+    assert.equal(afterMixed.apiBaseUrl, "https://keep.sorolens.example");
+    assert.equal(afterMixed.network, "standalone");
+    assert.deepEqual(afterMixed.notifySeverities, ["Warning"]);
   } finally {
     browser.restore();
   }
